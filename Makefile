@@ -26,9 +26,12 @@ ifeq ($(shell xcode-select -p 2>/dev/null),$(CLT_DIR))
 ifneq ($(wildcard $(PINNED_SDK)),)
 export SDKROOT ?= $(PINNED_SDK)
 endif
+# The CLT keep Swift Testing's macro plugin in a subdirectory that
+# SwiftPM's default build system doesn't search.
+TEST_FLAGS := -Xswiftc -plugin-path -Xswiftc $(CLT_DIR)/usr/lib/swift/host/plugins/testing
 endif
 
-.PHONY: build clean run
+.PHONY: build clean run test
 
 build:
 	swift build --package-path $(SWIFT_PKG) -c release
@@ -60,6 +63,9 @@ build:
 	codesign --force --deep --sign - $(SWIFT_APP)
 	codesign --verify --deep --strict $(SWIFT_APP) >/dev/null
 	@echo "Built $(SWIFT_APP) (version $(VERSION))"
+
+test:
+	swift test --package-path $(SWIFT_PKG) $(TEST_FLAGS)
 
 clean:
 	rm -rf $(SWIFT_APP) dist/ build/AppIcon.iconset $(SWIFT_PKG)/.build

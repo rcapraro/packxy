@@ -22,3 +22,7 @@ jobs:
       - name: swift build
         working-directory: Packxy
         run: swift build -c release
+
+      - name: swift test
+        working-directory: Packxy
+        run: swift test

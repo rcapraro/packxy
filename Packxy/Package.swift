@@ -9,8 +9,9 @@
 // into a proper .app bundle (Info.plist + icon + ad-hoc codesign) using
 // the same sips/iconutil pipeline the Go bundle already uses.
 //
-// Single-target executable: the Swift menu-bar app lives in
-// Sources/Packxy. No external dependencies — UserNotifications,
+// One executable target: the Swift menu-bar app lives in
+// Sources/Packxy, unit-tested by Tests/PackxyTests (Swift Testing,
+// which Command Line Tools ship; XCTest they don't). No external dependencies — UserNotifications,
 // SwiftUI, AppKit and ServiceManagement (SMAppService) are part of the
 // SDK.
 
@@ -25,6 +26,11 @@ let package = Package(
         .executableTarget(
             name: "Packxy",
             path: "Sources/Packxy"
+        ),
+        .testTarget(
+            name: "PackxyTests",
+            dependencies: ["Packxy"],
+            path: "Tests/PackxyTests"
         ),
     ]
 )

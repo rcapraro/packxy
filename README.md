@@ -495,6 +495,7 @@ brew install openfortivpn
 make build                          # → dist/Packxy.app (ad-hoc signed)
 cp -R dist/Packxy.app /Applications/ # install into /Applications
 make run                            # build + open the app
+make test                           # run the unit tests (Swift Testing)
 make clean                          # remove dist/, build/, Packxy/.build/
 ```
 
@@ -509,6 +510,8 @@ plugin the macOS 27 SDK needs. Set `SDKROOT` to use a different SDK.
 A plain `swift build` doesn't go through the Makefile, so prefix it the
 same way:
 `SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk swift build`.
+A plain `swift test` on such a machine additionally needs the Swift
+Testing macro plugin path, which `make test` passes for you.
 
 ## Releasing
 
