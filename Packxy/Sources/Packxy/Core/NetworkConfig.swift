@@ -37,6 +37,27 @@ struct DefaultRoute: Equatable {
     var iface: String
 }
 
+struct RouteEntry: Equatable, Sendable {
+    var destination: String
+    var mask: String?
+    var interface: String
+    var flags: Set<String>
+
+    var isDefault: Bool { destination == "default" }
+
+    var cidr: String? {
+        if isDefault { return "0.0.0.0/0" }
+        // route(8) prints no mask line for a host route.
+        guard let mask else { return NetworkConfig.canonicalCIDR("\(destination)/32") }
+        guard let prefix = NetworkConfig.maskToPrefix(mask) else { return nil }
+        return NetworkConfig.canonicalCIDR("\(destination)/\(prefix)")
+    }
+
+    // Learned by ARP and cloned off a LAN route, unlike a host route
+    // someone installed on purpose: flushing it only costs a re-ARP.
+    var isARPCache: Bool { flags.contains("LLINFO") && flags.contains("WASCLONED") }
+}
+
 enum NetworkConfig {
 
     // MARK: - Routes
@@ -143,6 +164,34 @@ enum NetworkConfig {
     /// Whether any of `cidrs` covers `ip`.
     static func routesCover(_ ip: String, cidrs: [String]) -> Bool {
         coveringCIDR(ip, cidrs: cidrs) != nil
+    }
+
+    static func canonicalCIDR(_ cidr: String) -> String? {
+        guard let (base, prefix) = parseCIDR(cidr) else { return nil }
+        return "\(formatIPv4(base & prefixMask(prefix)))/\(prefix)"
+    }
+
+    static func bounds(of cidr: String) -> (first: String, last: String)? {
+        guard let (base, prefix) = parseCIDR(cidr) else { return nil }
+        let mask = prefixMask(prefix)
+        return (formatIPv4(base & mask), formatIPv4(base | ~mask))
+    }
+
+    static func formatIPv4(_ value: UInt32) -> String {
+        "\(value >> 24).\((value >> 16) & 0xFF).\((value >> 8) & 0xFF).\(value & 0xFF)"
+    }
+
+    private static func parseCIDR(_ cidr: String) -> (base: UInt32, prefix: Int)? {
+        let parts = cidr.split(separator: "/")
+        guard parts.count == 2,
+              let prefix = Int(parts[1]), (0...32).contains(prefix),
+              let base = parseIPv4(String(parts[0]))
+        else { return nil }
+        return (base, prefix)
+    }
+
+    private static func prefixMask(_ prefix: Int) -> UInt32 {
+        prefix == 0 ? 0 : ~UInt32(0) << (32 - prefix)
     }
 
     /// Whether `ip` is in RFC1918 space (10/8, 172.16/12, 192.168/16).
@@ -363,19 +412,58 @@ enum NetworkConfig {
     /// traffic doesn't tunnel itself, which leaves the peer reachable
     /// only over the physical link.
     ///
-    /// Blocking (spawns route); must not run on the main actor.
+    /// Blocking: spawns route(8), a few milliseconds. Keep it out of
+    /// anything that polls from the main actor.
     static func routeInterface(for ip: String) -> String? {
+        routeEntry(for: ip)?.interface
+    }
+
+    static func routeEntry(for ip: String) -> RouteEntry? {
         guard !ip.isEmpty else { return nil }
         let result = runSync(["/sbin/route", "-n", "get", ip])
         guard result.code == 0 else { return nil }
-        for line in result.stdout.split(separator: "\n") {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            guard trimmed.hasPrefix("interface:") else { continue }
-            let iface = String(trimmed.dropFirst("interface:".count))
-                .trimmingCharacters(in: .whitespaces)
-            return iface.isEmpty ? nil : iface
+        return parseRouteGet(result.stdout)
+    }
+
+    static func parseRouteGet(_ output: String) -> RouteEntry? {
+        var fields: [String: String] = [:]
+        for line in output.split(separator: "\n") {
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            let key = line[..<colon].trimmingCharacters(in: .whitespaces)
+            fields[key] = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+        }
+        guard let destination = fields["destination"], !destination.isEmpty,
+              let iface = fields["interface"], !iface.isEmpty
+        else { return nil }
+        let flags = (fields["flags"] ?? "")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "<>"))
+            .split(separator: ",")
+            .map(String.init)
+        return RouteEntry(destination: destination, mask: fields["mask"], interface: iface, flags: Set(flags))
+    }
+
+    // route(8) has no exact-prefix lookup, so ask for both ends of the
+    // range: a more specific route can hide one end but rarely both.
+    // nil when neither answer is the prefix itself.
+    static func existingRoute(
+        exactly cidr: String,
+        lookup: (String) -> RouteEntry? = routeEntry(for:)
+    ) -> RouteEntry? {
+        guard let target = canonicalCIDR(cidr), let ends = bounds(of: cidr) else { return nil }
+        for address in [ends.first, ends.last] {
+            if let entry = lookup(address), entry.cidr == target { return entry }
         }
         return nil
+    }
+
+    static func flushARPEntry(_ entry: RouteEntry) -> Bool {
+        guard entry.isARPCache else { return false }
+        let unscoped = ["/sbin/route", "-q", "delete", "-host", entry.destination]
+        if entry.flags.contains("IFSCOPE"),
+           runSudo(unscoped + ["-ifscope", entry.interface]).code == 0 {
+            return true
+        }
+        return runSudo(unscoped).code == 0
     }
 
     /// Returns the point-to-point peer address of `iface`. For ppp0

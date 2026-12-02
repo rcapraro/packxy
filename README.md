@@ -131,8 +131,19 @@ Packxy adds `route add -net <cidr> -interface ppp0` for each CIDR in
 the configured `VPN_ROUTES`. Everything else continues to use the
 host's normal default route.
 
+If the exact prefix is already in the table on another interface —
+typically a home LAN on `192.168.0.0/24` reusing the corporate range —
+the kernel keeps that route, so the log warns that the range will not
+go through the VPN. Add the internal hosts you need as `/32` entries:
+the longest prefix wins, so `192.168.0.240/32` reaches ppp0 while the
+rest of the LAN stays local. (Renumbering the home LAN avoids the
+clash entirely.) A `/32` can also be blocked by the ARP cache, when
+something kept talking to that address over the LAN while the tunnel
+was down: Packxy flushes such a learned entry and retries, and only
+warns if that fails.
+
 Teardown only removes what Packxy created. A CIDR that was already in
-the routing table counts as covered but is never deleted: BSD
+the routing table is never deleted: BSD
 `route delete` matches on the destination and ignores the interface, so
 tearing down a merely-present prefix would rip out the host's own LAN
 route. The purge runs on reconnect and on an unexpected openfortivpn
@@ -385,26 +396,47 @@ would produce a confidently wrong warning. Only a finding that survives
 the last attempt is reported, so a verdict can take a few seconds to
 land in the log.
 
-Addresses are matched against every route actually installed — the
-configured `VPN_ROUTES` plus any gateway-pushed split routes Packxy
-adopted — and only IPv4 is resolved. Each host lands on one of four
-verdicts:
+Each address is checked against the interface the kernel would
+actually send it through (`route -n get`), not just against the CIDRs
+Packxy configured — and only IPv4 is resolved. Each host lands on one
+of these verdicts:
 
 ```
 Reachability: db.internal.example.com → 10.4.0.9 covered by 10.0.0.0/8.
-db.internal.example.com → 192.168.0.240 is not covered by VPN_ROUTES (10.0.0.0/8, 172.16.0.0/12). Add 192.168.0.0/24 in Settings → Split tunneling.
+Reachability: db.internal.example.com → 172.20.0.5 routed via ppp0.
+db.internal.example.com → 172.20.0.5 reaches ppp0 only through the default route, which points at the tunnel: no VPN_ROUTES entry (10.0.0.0/8) covers it. Add 172.20.0.0/24 in Settings → Split tunneling.
+db.internal.example.com → 192.168.0.240 is inside 192.168.0.0/24 but leaves via en0, not ppp0 — a local network probably uses the same range. Add 192.168.0.240/32 in Settings → Split tunneling.
+db.internal.example.com → 10.4.0.9 is inside 10.0.0.0/8 but the kernel has no route to it — the tunnel or the network probably went down. Reconnect.
+db.internal.example.com → 192.168.0.240 is not covered by VPN_ROUTES (10.0.0.0/8), and en0 already routes it locally. Add 192.168.0.240/32 rather than its /24 in Settings → Split tunneling.
+db.internal.example.com → 172.20.0.5 is not covered by VPN_ROUTES (10.0.0.0/8). Add 172.20.0.0/24 in Settings → Split tunneling.
 db.internal.example.com → 203.0.113.7 is a public address, so this lookup was not answered by the VPN DNS. Check /etc/resolver/<domain> and VPN_DOMAINS rather than adding a route.
 db.internal.example.com did not resolve — check VPN_DNS and the /etc/resolver domains.
 ```
 
-The first is the pass, and names the CIDR that covers the host. The
-second is a routing gap: the suggestion is the `/24` around the
-address, so copy it into *Routes*. The third is deliberately **not** a
-route suggestion — a public answer means the lookup never reached the
-VPN DNS, and routing a public `/24` into the tunnel would turn a DNS
-misconfiguration into permanent traffic hijacking. The fourth means no
-answer at all, which points at `VPN_DNS` or the `VPN_DOMAINS` resolver
-files rather than at routing.
+- **Covered** and **routed via ppp0** are the passes: the first names
+  the CIDR that covers the host, the second means another ppp0 route
+  (not one of yours) carries it.
+- **Only through the default route**: the default route still points at
+  the tunnel, so the host works now by accident and breaks once the
+  default is restored. Add the suggested CIDR.
+- **Inside … but leaves via en0**: the range is configured, but another
+  interface — usually the home LAN — already owns it. The suggestion is
+  a `/32` for that host alone.
+- **No route to it**: the range is configured, but the kernel has no
+  route at all — the tunnel or the network dropped mid-check.
+- **Already routes it locally**: not configured, and a LAN route claims
+  the address, so its `/24` would be shadowed too; add the `/32`.
+- **Not covered**: a plain routing gap; the suggestion is the `/24`
+  around the address, so copy it into *Routes*.
+- **Public address**: deliberately **not** a route suggestion — the
+  lookup never reached the VPN DNS, and routing a public `/24` into the
+  tunnel would turn a DNS misconfiguration into permanent traffic
+  hijacking.
+- **Did not resolve**: no answer at all, which points at `VPN_DNS` or
+  the `VPN_DOMAINS` resolver files rather than at routing.
+
+All but the passes are warnings, and the *VPN_ROUTES (…)* list names
+every configured range, including one another interface holds.
 
 ### Changing the domain password
 

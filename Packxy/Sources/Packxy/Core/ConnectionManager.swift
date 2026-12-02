@@ -78,6 +78,10 @@ final class ConnectionManager: ObservableObject {
     /// would tear out the host's own LAN or bridge route.
     private var installedRoutes: [String] = []
 
+    // Prefixes another interface (usually the LAN) already held: kept
+    // out of `routes`, since their traffic never reaches ppp0.
+    private var shadowedRoutes: [String] = []
+
     /// Bumped on every connect / reconnect / teardown. The post-connect
     /// reachability check captures the value it was launched with and
     /// discards its results if it no longer matches, so a slow
@@ -381,6 +385,7 @@ final class ConnectionManager: ObservableObject {
 
         routes.removeAll()
         installedRoutes.removeAll()
+        shadowedRoutes.removeAll()
         for cidr in config.vpnRoutes {
             addRoute(cidr, label: "route")
         }
@@ -395,7 +400,7 @@ final class ConnectionManager: ObservableObject {
         if facts.splitRoutes.isEmpty {
             appendLog("Gateway pushed no split routes (full-tunnel gateway) — using configured VPN_ROUTES only.")
         } else {
-            for cidr in facts.splitRoutes where !routes.contains(cidr) {
+            for cidr in facts.splitRoutes where !routes.contains(cidr) && !shadowedRoutes.contains(cidr) {
                 guard NetworkConfig.isAcceptableGatewayRoute(cidr) else {
                     // A pushed 0.0.0.0/0 (or the 0.0.0.0/1 +
                     // 128.0.0.0/1 half-internet pair) installed against
@@ -427,25 +432,60 @@ final class ConnectionManager: ObservableObject {
 
     /// Installs one CIDR against ppp0 and records it. A CIDR that was
     /// already in the table counts as covered (so it shows in the menu
-    /// bar) but is deliberately NOT recorded in `installedRoutes` —
-    /// we must not delete a route we didn't create.
+    /// bar) only when it already leads to ppp0; one owned by another
+    /// interface is reported as shadowed instead, unless it was a mere
+    /// ARP cache entry, which is flushed and replaced. A route we found
+    /// is never recorded in `installedRoutes` — we must not delete a
+    /// route we didn't create.
     ///
     /// Failures are logged and swallowed: partial route installation
     /// beats no VPN, and the user sees what made it through.
     private func addRoute(_ cidr: String, label: String) {
+        let created: Bool
         do {
-            let created = try NetworkConfig.addRoute(cidr: cidr, dev: "ppp0")
-            routes.append(cidr)
-            if created {
-                installedRoutes.append(cidr)
-                appendLog("Added \(label) \(cidr) via ppp0.")
-            } else {
-                appendLog("\(label.capitalized) \(cidr) already present — left as is.")
-            }
+            created = try NetworkConfig.addRoute(cidr: cidr, dev: "ppp0")
         } catch {
             NSLog("packxy: addRoute %@ (%@) failed: %@", cidr, label, error.localizedDescription)
             appendLog("route add \(cidr) (\(label)) failed: \(error.localizedDescription)", kind: .warn)
+            return
         }
+        if created {
+            recordInstalled(cidr, label: label)
+            return
+        }
+        // nil when route(8) can't pin down the prefix itself; assume it
+        // is ours rather than raise a false alarm.
+        guard let existing = NetworkConfig.existingRoute(exactly: cidr), existing.interface != "ppp0" else {
+            routes.append(cidr)
+            appendLog("\(label.capitalized) \(cidr) already present — left as is.")
+            return
+        }
+        // A /32 the LAN merely ARPed while the tunnel was down blocks the
+        // add just like a real route would.
+        if NetworkConfig.flushARPEntry(existing),
+           (try? NetworkConfig.addRoute(cidr: cidr, dev: "ppp0")) == true {
+            appendLog("Flushed the stale ARP entry for \(existing.destination) on \(existing.interface).")
+            recordInstalled(cidr, label: label)
+            return
+        }
+        shadowedRoutes.append(cidr)
+        appendLog(Self.shadowedRouteWarning(cidr, label: label, owner: existing.interface), kind: .warn)
+    }
+
+    private func recordInstalled(_ cidr: String, label: String) {
+        routes.append(cidr)
+        installedRoutes.append(cidr)
+        appendLog("Added \(label) \(cidr) via ppp0.")
+    }
+
+    static func shadowedRouteWarning(_ cidr: String, label: String, owner: String) -> String {
+        let head = "\(label.capitalized) \(cidr) already exists via \(owner), so its traffic will not go through the VPN"
+        if cidr.hasSuffix("/32") {
+            let host = cidr.dropLast("/32".count)
+            return head + ". If \(host) is in the ARP cache, `sudo arp -d \(host)` clears it; then reconnect."
+        }
+        return head + " — your local network probably uses the same range. "
+            + "Add the internal hosts you need as /32 entries in Settings → Split tunneling."
     }
 
     /// Deletes every route this process created and clears the route
@@ -459,6 +499,7 @@ final class ConnectionManager: ObservableObject {
         }
         installedRoutes.removeAll()
         routes.removeAll()
+        shadowedRoutes.removeAll()
     }
 
     /// Starts the once-a-second performance poll for the connection
@@ -474,8 +515,8 @@ final class ConnectionManager: ObservableObject {
     /// The candidates are handed over unfiltered: the monitor rejects
     /// any that don't actually route over ppp0, by asking the kernel
     /// rather than by inferring it from the CIDRs we installed. A route
-    /// in `routes` may have been in the table before we arrived and
-    /// point at another interface entirely — which for an RFC1918
+    /// in `routes` can still be overridden by a more specific one on
+    /// another interface — which for an RFC1918
     /// nameserver the user's own LAN happens to own would mean reporting
     /// a ~1 ms LAN round-trip as though it were the tunnel's.
     private func startMetrics(facts: GatewayFacts) {
@@ -509,9 +550,11 @@ final class ConnectionManager: ObservableObject {
     }
 
     /// Resolves every `VPN_TEST_HOSTS` entry and warns about any
-    /// address no installed route covers — the failure this whole
-    /// feature exists for: DNS answers correctly, the packets then
-    /// leave via the host default route and die there.
+    /// address the kernel would not send through ppp0 — the failure
+    /// this whole feature exists for: DNS answers correctly, the packets
+    /// then leave via another interface and die there. Asking the kernel
+    /// rather than matching `routes` also catches a configured CIDR
+    /// shadowed by a more specific or pre-existing LAN route.
     ///
     /// Runs detached and after the `.connected` transition so it never
     /// delays the connect: getaddrinfo(3) blocks, sometimes for
@@ -527,7 +570,8 @@ final class ConnectionManager: ObservableObject {
     private func runReachabilityCheck(config: Config) {
         let hosts = config.vpnTestHosts
         guard !hosts.isEmpty else { return }
-        let cidrs = routes
+        let installed = routes
+        let attempted = routes + shadowedRoutes
         let epoch = connectionEpoch
 
         // Announce synchronously, before the 2 s wait. Otherwise the
@@ -537,9 +581,8 @@ final class ConnectionManager: ObservableObject {
 
         reachabilityTask = Task.detached(priority: .utility) { [weak self] in
             let attempts = 3
-            var collected: [Uncovered] = []
+            var findings: [ReachabilityFinding] = []
             var missing: [String] = []
-            var reachable: [Covered] = []
 
             for attempt in 1...attempts {
                 // Give mDNSResponder time to notice the resolver files
@@ -547,9 +590,8 @@ final class ConnectionManager: ObservableObject {
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
                 if Task.isCancelled { return }
 
-                collected = []
+                findings = []
                 missing = []
-                reachable = []
                 for host in hosts {
                     let addresses = NetworkConfig.resolveIPv4(host)
                     if addresses.isEmpty {
@@ -557,77 +599,51 @@ final class ConnectionManager: ObservableObject {
                         continue
                     }
                     for ip in addresses {
-                        if let cidr = NetworkConfig.coveringCIDR(ip, cidrs: cidrs) {
-                            reachable.append(Covered(host: host, ip: ip, cidr: cidr))
-                        } else {
-                            collected.append(Uncovered(host: host, ip: ip,
-                                                       suggestion: NetworkConfig.suggestedCIDR(for: ip)))
-                        }
+                        let verdict = Reachability.verdict(ip: ip, route: NetworkConfig.routeEntry(for: ip),
+                                                           installed: installed, attempted: attempted)
+                        findings.append(ReachabilityFinding(host: host, ip: ip, verdict: verdict))
                     }
                 }
                 // Clean run — report the successes and stop early.
-                if collected.isEmpty && missing.isEmpty { break }
+                if missing.isEmpty && findings.allSatisfy(\.verdict.isPass) { break }
                 if attempt == attempts { break }
             }
 
             if Task.isCancelled { return }
             // Freeze before crossing the actor hop — mutable locals
             // can't be captured by a concurrently-executing closure.
-            let findings = collected
+            let results = findings
             let unresolved = missing
-            let ok = reachable
-            await self?.reportReachability(covered: ok, unresolved: unresolved,
-                                           findings: findings, cidrs: cidrs, epoch: epoch)
+            await self?.reportReachability(results, unresolved: unresolved, configured: attempted, epoch: epoch)
         }
     }
 
-    /// One uncovered `host → ip` pair found by the reachability check.
-    /// `suggestion` is nil when the address isn't RFC1918 — see
-    /// `NetworkConfig.suggestedCIDR`.
-    private struct Uncovered: Sendable {
+    private struct ReachabilityFinding: Sendable {
         let host: String
         let ip: String
-        let suggestion: String?
-    }
-
-    /// A `host → ip` that an installed route does cover, and which one.
-    private struct Covered: Sendable {
-        let host: String
-        let ip: String
-        let cidr: String
+        let verdict: Reachability.Verdict
     }
 
     /// MainActor half of `runReachabilityCheck` — the only part that
     /// touches `log`. Drops everything if the connection it was
     /// launched for is gone.
-    private func reportReachability(covered ok: [Covered], unresolved: [String],
-                                    findings: [Uncovered],
-                                    cidrs: [String], epoch: Int) {
+    private func reportReachability(_ findings: [ReachabilityFinding], unresolved: [String],
+                                    configured: [String], epoch: Int) {
         guard epoch == connectionEpoch else { return }
-        let covered = cidrs.isEmpty ? "none" : cidrs.joined(separator: ", ")
-        for entry in ok {
-            appendLog("Reachability: \(entry.host) → \(entry.ip) covered by \(entry.cidr).")
+        func log(_ finding: ReachabilityFinding, kind: LogEntry.Kind) {
+            appendLog(Reachability.message(host: finding.host, ip: finding.ip,
+                                           verdict: finding.verdict, configured: configured),
+                      kind: kind)
+        }
+        for finding in findings where finding.verdict.isPass {
+            log(finding, kind: .info)
         }
         for host in unresolved {
             appendLog("\(host) did not resolve — check VPN_DNS and the /etc/resolver domains.",
                       kind: .warn)
         }
-        for finding in findings {
-            if let suggestion = finding.suggestion {
-                appendLog(
-                    "\(finding.host) → \(finding.ip) is not covered by VPN_ROUTES (\(covered)). "
-                    + "Add \(suggestion) in Settings → Split tunneling.",
-                    kind: .warn)
-            } else {
-                // Public address: the lookup was answered outside the
-                // internal zone. Routing that prefix into the tunnel
-                // would hijack unrelated traffic, so point at the
-                // actual cause instead of suggesting a CIDR.
-                appendLog(
-                    "\(finding.host) → \(finding.ip) is a public address, so this lookup was not answered "
-                    + "by the VPN DNS. Check /etc/resolver/<domain> and VPN_DOMAINS rather than adding a route.",
-                    kind: .warn)
-            }
+        for finding in findings where !finding.verdict.isPass {
+            log(finding, kind: .warn)
         }
     }
 
