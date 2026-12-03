@@ -17,6 +17,7 @@ struct ConfigStoreTests {
         VPN_DNS=10.0.0.1
         VPN_DOMAINS="corp.local,internal.example.com"
         VPN_TEST_HOSTS=db.corp.local
+        VM_NAT_SOURCES=192.168.64.0/24, 192.168.65.0/24
 
         UNKNOWN=ignored
         not a key value line
@@ -35,6 +36,7 @@ struct ConfigStoreTests {
         #expect(c.vpnDNS == "10.0.0.1")
         #expect(c.vpnDomains == ["corp.local", "internal.example.com"])
         #expect(c.vpnTestHosts == ["db.corp.local"])
+        #expect(c.vmNATSources == ["192.168.64.0/24", "192.168.65.0/24"])
     }
 
     @Test func onlyOneEnablesTheFTMPushFlag() {
@@ -61,6 +63,7 @@ struct ConfigStoreTests {
         c.vpnDNS = "10.0.0.1"
         c.vpnDomains = ["corp.local", "internal.example.com"]
         c.vpnTestHosts = ["db.corp.local"]
+        c.vmNATSources = ["192.168.64.0/24", "192.168.65.0/24"]
 
         #expect(ConfigStore.parse(ConfigStore.serialize(c)) == c)
     }

@@ -166,9 +166,13 @@ enum Installer {
         #                   TTY), so these specific commands are granted without
         #                   password. Wildcards don't match `/`, so writes are
         #                   confined to /etc/resolver/ flat files only.
+        #   pfctl         — NAT VM subnets (VM_NAT_SOURCES) behind ppp0's address,
+        #                   since vmnet only NATs on the primary interface. Load
+        #                   and flush are confined to the com.apple/packxy anchor;
+        #                   -E enables pf, which stays on Apple's pass-all rules.
         #
         # Remove this file with `sudo rm \(sudoersPath)`.
-        \(username) ALL=(root) NOPASSWD: \(openfortivpnBin), /usr/bin/pkill -TERM -x openfortivpn, /usr/bin/pkill -KILL -x openfortivpn, /sbin/route, /bin/mkdir -p /etc/resolver, /usr/bin/tee /etc/resolver/*, /bin/rm -f /etc/resolver/*
+        \(username) ALL=(root) NOPASSWD: \(openfortivpnBin), /usr/bin/pkill -TERM -x openfortivpn, /usr/bin/pkill -KILL -x openfortivpn, /sbin/route, /bin/mkdir -p /etc/resolver, /usr/bin/tee /etc/resolver/*, /bin/rm -f /etc/resolver/*, /sbin/pfctl -a com.apple/packxy -f -, /sbin/pfctl -a com.apple/packxy -F all, /sbin/pfctl -E
         """
     }
 

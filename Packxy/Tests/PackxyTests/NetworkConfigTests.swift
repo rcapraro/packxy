@@ -121,6 +121,34 @@ struct CIDRMathTests {
     }
 }
 
+struct VMNATTests {
+    @Test(arguments: ["192.168.64.0/24", "10.0.0.0/8", "0.0.0.0/0", "192.168.0.240/32"])
+    func acceptsIPv4CIDRs(_ input: String) {
+        #expect(NetworkConfig.isValidCIDR(input))
+    }
+
+    @Test(arguments: [
+        "", "192.168.64.0", "192.168.64.0/", "192.168.64.0/33", "192.168.64.0/-1",
+        "192.168.64.0/+8", "300.0.0.0/8", "10.0.0/8", "+10.0.0.0/8", "10.0.0.0/8/8",
+        "10.0.0.0/8 }", "any", "192.168.64.0/24\npass all", "١٠.0.0.0/8",
+    ])
+    func rejectsAnythingElse(_ input: String) {
+        #expect(!NetworkConfig.isValidCIDR(input))
+    }
+
+    @Test func natRuleTranslatesEverySourceBehindTheInterfaceAddress() {
+        #expect(NetworkConfig.natRule(sources: ["192.168.64.0/24", "192.168.65.0/24"])
+            == "nat on ppp0 inet from { 192.168.64.0/24, 192.168.65.0/24 } to any -> (ppp0)\n")
+    }
+
+    @Test func recognisesSudoRefusals() {
+        #expect(NetworkConfig.isSudoRefusal("sudo: a password is required"))
+        #expect(NetworkConfig.isSudoRefusal(
+            "Sorry, user jdoe is not allowed to execute '/sbin/pfctl -E' as root on mac."))
+        #expect(!NetworkConfig.isSudoRefusal("pfctl: Syntax error in config file"))
+    }
+}
+
 // Read-only queries against the running kernel and resolver, limited
 // to loopback so they hold on any Mac, connected or not.
 struct SystemQueryTests {

@@ -1,6 +1,7 @@
 // macOS network-side helpers used by ConnectionManager:
 //
 //   • addRoute / removeRoute      — route(8) entries via sudo -n
+//   • enableVMNAT / disableVMNAT  — pf NAT of VM subnets onto ppp0
 //   • writeResolver / removeResolver — /etc/resolver/<domain> files
 //   • captureDefaultRoute / restoreDefaultIfHijacked — preserve the
 //     host default route after openfortivpn brings ppp0 up
@@ -9,7 +10,8 @@
 //
 // All operations rely on the sudoers drop-in installed by
 // Installer.install(): /sbin/route, /usr/bin/tee /etc/resolver/*,
-// /bin/rm -f /etc/resolver/*, /bin/mkdir -p /etc/resolver. Without
+// /bin/rm -f /etc/resolver/*, /bin/mkdir -p /etc/resolver, and the
+// three /sbin/pfctl forms scoped to the packxy anchor. Without
 // that drop-in `sudo -n` would prompt for a password (impossible
 // from a GUI app) and every call here would fail.
 
@@ -109,6 +111,50 @@ enum NetworkConfig {
             : output.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    // MARK: - VM NAT
+
+    /// Child of the `com.apple/*` anchors that the stock /etc/pf.conf
+    /// already evaluates, so loading into it needs no pf.conf edit.
+    static let natAnchor = "com.apple/packxy"
+
+    static func natRule(sources: [String], dev: String = "ppp0") -> String {
+        "nat on \(dev) inet from { \(sources.joined(separator: ", ")) } to any -> (\(dev))\n"
+    }
+
+    /// Loads the NAT rule for `sources` into `natAnchor` and enables pf.
+    /// Callers must pass only `isValidCIDR` entries. Returns nil on
+    /// success, or a human-readable reason on failure.
+    ///
+    /// The `pfctl -E` token is deliberately dropped: releasing it would
+    /// need `pfctl -X <token>` in sudoers, and a sudoers wildcard there
+    /// matches arbitrary extra arguments. pf stays enabled on Apple's
+    /// pass-all default ruleset, as vmnet already leaves it.
+    static func enableVMNAT(sources: [String]) -> String? {
+        let load = runSudo(["/sbin/pfctl", "-a", natAnchor, "-f", "-"], input: natRule(sources: sources))
+        if load.code != 0 { return failureReason(load) }
+        let enable = runSudo(["/sbin/pfctl", "-E"])
+        return enable.code == 0 ? nil : failureReason(enable)
+    }
+
+    /// Flushes `natAnchor`. Returns nil on success, or a reason.
+    @discardableResult
+    static func disableVMNAT() -> String? {
+        let result = runSudo(["/sbin/pfctl", "-a", natAnchor, "-F", "all"])
+        return result.code == 0 ? nil : failureReason(result)
+    }
+
+    /// Whether `reason` is `sudo -n` refusing a command — a sudoers
+    /// drop-in older than the command it is asked to run.
+    static func isSudoRefusal(_ reason: String) -> Bool {
+        reason.contains("a password is required") || reason.contains("not allowed to execute")
+    }
+
+    private static func failureReason(_ result: RunResult) -> String {
+        let output = (result.stderr.isEmpty ? result.stdout : result.stderr)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return output.isEmpty ? "exit \(result.code)" : output
+    }
+
     // MARK: - CIDR math
     //
     // Used by the post-connect reachability check. Everything here is
@@ -139,6 +185,20 @@ enum NetworkConfig {
         let rebuilt: UInt32 = prefix == 0 ? 0 : ~UInt32(0) << (32 - prefix)
         guard rebuilt == bits else { return nil }
         return prefix
+    }
+
+    /// Strict `a.b.c.d/N` check. CIDRs are interpolated into pf rule
+    /// text loaded as root, so anything that isn't exactly this shape
+    /// must never reach `pfctl`.
+    static func isValidCIDR(_ cidr: String) -> Bool {
+        let parts = cidr.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 2,
+              parts[1].allSatisfy(\.isASCII), parts[1].allSatisfy(\.isNumber),
+              let prefix = Int(parts[1]), (0...32).contains(prefix)
+        else { return false }
+        let octets = parts[0].split(separator: ".", omittingEmptySubsequences: false)
+        return octets.allSatisfy { $0.allSatisfy(\.isASCII) && $0.allSatisfy(\.isNumber) }
+            && parseIPv4(String(parts[0])) != nil
     }
 
     /// Whether `ip` falls inside `cidr` ("a.b.c.d/N").
@@ -519,23 +579,29 @@ enum NetworkConfig {
     }
 
     /// Runs `sudo -n <argv>` and captures stdout/stderr.
-    fileprivate static func runSudo(_ argv: [String]) -> RunResult {
-        runSync(["/usr/bin/sudo", "-n"] + argv)
+    fileprivate static func runSudo(_ argv: [String], input: String? = nil) -> RunResult {
+        runSync(["/usr/bin/sudo", "-n"] + argv, input: input)
     }
 
-    fileprivate static func runSync(_ argv: [String]) -> RunResult {
+    fileprivate static func runSync(_ argv: [String], input: String? = nil) -> RunResult {
         guard let first = argv.first else { return RunResult(code: -1, stdout: "", stderr: "empty argv") }
         let task = Process()
         task.executableURL = URL(fileURLWithPath: first)
         task.arguments = Array(argv.dropFirst())
         let out = Pipe()
         let err = Pipe()
+        let stdin = input.map { _ in Pipe() }
         task.standardOutput = out
         task.standardError = err
+        if let stdin { task.standardInput = stdin }
         do {
             try task.run()
         } catch {
             return RunResult(code: -1, stdout: "", stderr: error.localizedDescription)
+        }
+        if let stdin, let input {
+            stdin.fileHandleForWriting.write(Data(input.utf8))
+            try? stdin.fileHandleForWriting.close()
         }
 
         // Drain both pipes concurrently BEFORE waitUntilExit. Reading
