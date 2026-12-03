@@ -532,6 +532,19 @@ private struct SplitTunnelingPane: View {
                 Text("Hostnames resolved after each connect. Packxy warns in the activity log if one resolves to an address your routes don't cover.")
                     .font(.callout).foregroundStyle(.secondary)
             }
+
+            Section {
+                EditableList(
+                    items: $appState.config.vmNATSources,
+                    placeholder: "192.168.64.0/24",
+                    validate: validateCIDR
+                )
+            } header: {
+                Text("Virtual machines")
+            } footer: {
+                Text("VM subnets (UTM Shared, Docker…) NATed behind the VPN address so guests can reach the routes above. Needs Installation → Reinstall… once.")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
         }
         .formStyle(.grouped)
         .scrollIndicators(.never)
@@ -539,19 +552,7 @@ private struct SplitTunnelingPane: View {
     }
 
     private func validateCIDR(_ value: String) -> String? {
-        // Lightweight check: NUM.NUM.NUM.NUM/NUM. Real parsing happens
-        // when `route add` runs; this just catches obvious typos.
-        let parts = value.split(separator: "/")
-        guard parts.count == 2,
-              let bits = Int(parts[1]), (0...32).contains(bits) else {
-            return "Expected IP/MASK (e.g. 10.0.0.0/8)."
-        }
-        let octets = parts[0].split(separator: ".")
-        guard octets.count == 4,
-              octets.allSatisfy({ Int($0).map { (0...255).contains($0) } ?? false }) else {
-            return "Invalid IPv4 address."
-        }
-        return nil
+        NetworkConfig.isValidCIDR(value) ? nil : "Expected IP/MASK (e.g. 10.0.0.0/8)."
     }
 
     private func validateDomain(_ value: String) -> String? {

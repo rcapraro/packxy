@@ -160,8 +160,9 @@ exit too, not just on **Disconnect**.
 3. Click the Packxy menu-bar icon → **Settings…** → **Installation** →
    **Install…**. macOS asks for your admin password and writes:
    - `/etc/sudoers.d/packxy` — grants the current user passwordless
-     sudo for `openfortivpn`, `pkill -x openfortivpn`, `route`, and
-     `tee/rm/mkdir` on `/etc/resolver/*`.
+     sudo for `openfortivpn`, `pkill -x openfortivpn`, `route`,
+     `tee/rm/mkdir` on `/etc/resolver/*`, and `pfctl` load/flush on the
+     `com.apple/packxy` anchor plus `pfctl -E` (VM NAT).
    - `/etc/ppp/peers/packxy` — pppd peer file with the split-tunnel
      options.
 4. Switch to the **Connection** pane and fill in: host, port,
@@ -201,7 +202,9 @@ of it so you always know which build you're configuring:
   with a CIDR-shape check on input. *Split DNS*: the internal resolver
   address and the domains it answers for, each written to
   `/etc/resolver/<domain>`. *Reachability check*: the `VPN_TEST_HOSTS`
-  hostnames re-resolved after every connect.
+  hostnames re-resolved after every connect. *Virtual machines*: the
+  `VM_NAT_SOURCES` subnets NATed behind the VPN address (see
+  Troubleshooting).
 
 Connection and Split tunneling edit the config file, so they share a
 save bar: an orange **Unsaved** dot whenever the in-memory config
@@ -476,6 +479,8 @@ VPN_DNS=10.0.0.1
 VPN_DOMAINS=internal.example.com,corp.local
 # Optional: hostnames checked after each connect — see Reachability check.
 VPN_TEST_HOSTS=db.internal.example.com
+# Optional: VM subnets NATed behind ppp0 (UTM Shared mode default shown).
+VM_NAT_SOURCES=192.168.64.0/24
 ```
 
 Inline `#` comments are **not** stripped — a `#` must start its own
@@ -590,6 +595,18 @@ hand if you want a clean slate.
   name the CIDR to add (see *Reachability check* above). Corporate
   networks frequently span more than one RFC1918 block — e.g.
   `10.0.0.0/8` *and* `192.168.0.0/24`.
+- **A VM reaches the internet but not the VPN, while the Mac does** —
+  in UTM *Shared* mode (or Docker Desktop, Parallels shared…) the
+  guest's packets reach the Mac, follow `VPN_ROUTES` into `ppp0`, and
+  leave with the guest's own source (`192.168.64.x`): vmnet only NATs
+  on the primary interface, so the FortiGate drops them.
+  `sudo tcpdump -ni ppp0 icmp` while the guest pings shows it. Add the
+  guest subnet (`ipconfig` / `ip addr` in the VM; UTM defaults to
+  `192.168.64.0/24`) under *Split tunneling → Virtual machines* and
+  reconnect; `sudo pfctl -a com.apple/packxy -s nat` shows the rule.
+  Installs made before this feature need **Reinstall…** once to grant
+  `pfctl`. A VM in *Bridged* mode on the same LAN as the target never
+  goes through the Mac; switch it to Shared.
 - **Packxy has a Dock icon all of a sudden** — expected. The app is an
   `LSUIElement` agent, the weakest claimant under macOS' cooperative
   activation model, and a window opened from that state lands behind

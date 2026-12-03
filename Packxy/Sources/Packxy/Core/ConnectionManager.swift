@@ -35,6 +35,8 @@ final class ConnectionManager: ObservableObject {
     @Published private(set) var state: ConnectionState = .disconnected
     @Published private(set) var routes: [String] = []
     @Published private(set) var domains: [String] = []
+    /// VM subnets currently NATed behind ppp0; empty when no rule is loaded.
+    @Published private(set) var natSources: [String] = []
     /// Last failure message surfaced by OpenfortivpnDriver, kept
     /// around so the ConnectionWindow can show what actually went
     /// wrong on `.dropped(.startupFailure)` (instead of a generic
@@ -129,7 +131,7 @@ final class ConnectionManager: ObservableObject {
     /// Quitting in any of those states without a teardown strands DNS
     /// and routes with no app left to clean them up.
     var needsTeardown: Bool {
-        if openfortivpn != nil || !installedRoutes.isEmpty || !domains.isEmpty {
+        if openfortivpn != nil || !installedRoutes.isEmpty || !domains.isEmpty || !natSources.isEmpty {
             return true
         }
         switch state {
@@ -248,6 +250,7 @@ final class ConnectionManager: ObservableObject {
         // *current* VPN_ROUTES, so a CIDR the user has since removed
         // would linger forever pointing at a stale interface.
         purgeInstalledRoutes()
+        removeVMNAT()
         // Resolvers DO persist across openfortivpn drops (they're
         // /etc/resolver files unrelated to ppp0), so keep them in
         // place. We'll re-write them after the new tunnel to make
@@ -304,6 +307,7 @@ final class ConnectionManager: ObservableObject {
         }
         domains.removeAll()
         purgeInstalledRoutes()
+        removeVMNAT()
         lastError = nil
 
         appendLog("Disconnected.")
@@ -415,6 +419,8 @@ final class ConnectionManager: ObservableObject {
             }
         }
 
+        applyVMNAT(config: config)
+
         domains.removeAll()
         if config.hasSplitDNS {
             for domain in config.vpnDomains {
@@ -486,6 +492,38 @@ final class ConnectionManager: ObservableObject {
         }
         return head + " — your local network probably uses the same range. "
             + "Add the internal hosts you need as /32 entries in Settings → Split tunneling."
+    }
+
+    /// NATs the configured VM subnets behind ppp0. Failures are logged
+    /// and swallowed like route failures: the host itself still works.
+    private func applyVMNAT(config: Config) {
+        guard !config.vmNATSources.isEmpty else { return }
+        let sources = config.vmNATSources.filter(NetworkConfig.isValidCIDR)
+        for rejected in config.vmNATSources where !sources.contains(rejected) {
+            appendLog("Ignoring VM NAT source \(rejected): not an IPv4 CIDR.", kind: .warn)
+        }
+        guard !sources.isEmpty else { return }
+
+        if let reason = NetworkConfig.enableVMNAT(sources: sources) {
+            NSLog("packxy: enableVMNAT failed: %@", reason)
+            let hint = NetworkConfig.isSudoRefusal(reason)
+                ? " Settings → Installation → Reinstall… to grant pfctl." : ""
+            appendLog("VM NAT failed: \(reason).\(hint)", kind: .warn)
+            return
+        }
+        natSources = sources
+        appendLog("NAT for VM subnets \(sources.joined(separator: ", ")) via ppp0.")
+    }
+
+    private func removeVMNAT() {
+        guard !natSources.isEmpty else { return }
+        if let reason = NetworkConfig.disableVMNAT() {
+            NSLog("packxy: disableVMNAT failed: %@", reason)
+            appendLog("VM NAT removal failed: \(reason)", kind: .warn)
+            return
+        }
+        natSources.removeAll()
+        appendLog("Removed VM NAT.")
     }
 
     /// Deletes every route this process created and clears the route
