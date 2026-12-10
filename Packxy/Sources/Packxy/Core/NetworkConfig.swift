@@ -364,8 +364,7 @@ enum NetworkConfig {
         task.standardError = stderr
 
         try task.run()
-        stdin.fileHandleForWriting.write(body.data(using: .utf8) ?? Data())
-        try? stdin.fileHandleForWriting.close()
+        feed(Data(body.utf8), to: stdin)
 
         // Drain stderr asynchronously to avoid buffer-fill deadlock.
         var errData = Data()
@@ -583,6 +582,17 @@ enum NetworkConfig {
         runSync(["/usr/bin/sudo", "-n"] + argv, input: input)
     }
 
+    /// The child may exit before reading stdin (e.g. `sudo -n` refusing the
+    /// command). Writing to that closed pipe would raise SIGPIPE, which
+    /// kills the app, or an Objective-C exception Swift cannot catch; the
+    /// child's own error output already reports the failure.
+    private static func feed(_ data: Data, to pipe: Pipe) {
+        let handle = pipe.fileHandleForWriting
+        _ = fcntl(handle.fileDescriptor, F_SETNOSIGPIPE, 1)
+        try? handle.write(contentsOf: data)
+        try? handle.close()
+    }
+
     fileprivate static func runSync(_ argv: [String], input: String? = nil) -> RunResult {
         guard let first = argv.first else { return RunResult(code: -1, stdout: "", stderr: "empty argv") }
         let task = Process()
@@ -600,8 +610,7 @@ enum NetworkConfig {
             return RunResult(code: -1, stdout: "", stderr: error.localizedDescription)
         }
         if let stdin, let input {
-            stdin.fileHandleForWriting.write(Data(input.utf8))
-            try? stdin.fileHandleForWriting.close()
+            feed(Data(input.utf8), to: stdin)
         }
 
         // Drain both pipes concurrently BEFORE waitUntilExit. Reading
