@@ -89,6 +89,10 @@ struct MenuBarContent: View {
                 Text("DNS: \(summarize(cm.domains))")
                     .foregroundStyle(.secondary)
             }
+            if !cm.natSources.isEmpty {
+                Text("VM NAT: \(summarize(cm.natSources))")
+                    .foregroundStyle(.secondary)
+            }
         default:
             EmptyView()
         }

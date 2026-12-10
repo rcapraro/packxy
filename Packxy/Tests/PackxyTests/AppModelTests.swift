@@ -77,6 +77,17 @@ struct InstallerTemplateTests {
         #expect(grant.contains("/usr/bin/pkill -TERM -x openfortivpn"))
     }
 
+    @Test func sudoersConfinesPfctlToThePackxyAnchor() {
+        let body = Installer.sudoersTemplate(username: "jdoe", openfortivpnBin: "/opt/homebrew/bin/openfortivpn")
+        let grant = body.split(separator: "\n").last.map(String.init) ?? ""
+        let pfctl = grant.components(separatedBy: ", ").filter { $0.hasPrefix("/sbin/pfctl") }
+        #expect(pfctl == [
+            "/sbin/pfctl -a com.apple/packxy -f -",
+            "/sbin/pfctl -a com.apple/packxy -F all",
+            "/sbin/pfctl -E",
+        ])
+    }
+
     @Test func pppdPeerNeverTakesTheDefaultRoute() {
         let body = Installer.peerTemplate(interval: 10, failure: 6)
         #expect(body.contains("\nnodefaultroute\n"))

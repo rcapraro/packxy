@@ -27,6 +27,11 @@ struct Config: Equatable {
     /// one lands outside `vpnRoutes` — the "name resolves but nothing
     /// routes there" failure mode.
     var vpnTestHosts: [String] = []
+    /// Local subnets of VMs (UTM Shared, Docker…) whose forwarded
+    /// traffic is NATed behind ppp0's address. vmnet only NATs on the
+    /// primary interface, so without this a guest's packets enter the
+    /// tunnel with a source the FortiGate drops.
+    var vmNATSources: [String] = []
 
     var hasSplitTunneling: Bool { !vpnRoutes.isEmpty }
     var hasSplitDNS: Bool { !vpnDNS.isEmpty && !vpnDomains.isEmpty }
@@ -105,6 +110,7 @@ enum ConfigStore {
             case "VPN_DNS":           c.vpnDNS = value
             case "VPN_DOMAINS":       c.vpnDomains = splitCSV(value)
             case "VPN_TEST_HOSTS":    c.vpnTestHosts = splitCSV(value)
+            case "VM_NAT_SOURCES":    c.vmNATSources = splitCSV(value)
             // FORTI_OTP is intentionally not persisted: it's a single-use
             // 30 s token that has no business living in a file.
             default: break
@@ -182,6 +188,8 @@ enum ConfigStore {
         b += "# Hostnames re-resolved after each connect; Packxy warns if one\n"
         b += "# resolves to an address no VPN_ROUTES entry covers.\n"
         b += kv("VPN_TEST_HOSTS", c.vpnTestHosts.joined(separator: ","))
+        b += "# VM subnets (e.g. UTM Shared 192.168.64.0/24) NATed behind ppp0's address.\n"
+        b += kv("VM_NAT_SOURCES", c.vmNATSources.joined(separator: ","))
 
         return b
     }
