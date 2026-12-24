@@ -751,20 +751,26 @@ final class ConnectionManager: ObservableObject {
     /// pppd (or tun) in all cases"*. It deletes the /32 to the gateway
     /// that pppd pointed at ppp0, which would otherwise route the
     /// tunnel's own TLS traffic into the tunnel. Desirable, not a fault.
-    private static let benignDriverWarnings = [
-        "Removing wrong route to vpn server",
+    ///
+    /// `Unknown authentication result: 2` comes from `auth_log_in`
+    /// (src/http.c), whose `ret=` switch only knows 0, 1 and 6. A
+    /// gateway with two-factor auth answers the first logincheck with
+    /// `ret=2` plus `tokeninfo=`, which the code right after the switch
+    /// handles by sending the OTP. Expected on every OTP connect.
+    private static let benignDriverWarnings: Set = [
+        "Removing wrong route to vpn server...",
+        "Unknown authentication result: 2",
     ]
 
     /// Maps an openfortivpn output line to a log severity. Without
     /// this every line renders `.driver` grey, so the one line that
     /// explains a failed connect is the least visible thing on screen.
-    private static func kind(forDriverLine text: String) -> LogEntry.Kind {
+    static func kind(forDriverLine text: String) -> LogEntry.Kind {
         let trimmed = text.trimmingCharacters(in: .whitespaces)
         if trimmed.hasPrefix("ERROR:") { return .error }
-        if trimmed.hasPrefix("WARN:") {
-            return benignDriverWarnings.contains(where: trimmed.contains) ? .driver : .warn
-        }
-        return .driver
+        guard trimmed.hasPrefix("WARN:") else { return .driver }
+        let message = trimmed.dropFirst("WARN:".count).trimmingCharacters(in: .whitespaces)
+        return benignDriverWarnings.contains(message) ? .driver : .warn
     }
 
     /// One line naming the running build, logged at every connect.

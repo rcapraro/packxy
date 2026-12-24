@@ -351,8 +351,9 @@ own milestones interleave in real time with openfortivpn's output —
 driver lines are stamped when they're read from the pipe, so the
 chronology holds even when a line reaches the UI late. `WARN:` renders
 orange and `ERROR:` red, except for the `Removing wrong route to vpn
-server` warning that appears on every healthy macOS connect, which is
-deliberately left grey (see *Troubleshooting*).
+server` and `Unknown authentication result: 2` warnings that appear on
+every healthy connect, which are deliberately left grey (see
+*Troubleshooting*).
 
 ```
 15:04:01  Connecting to vpn.example.com…
@@ -577,6 +578,12 @@ hand if you want a clean slate.
   it would route the tunnel's own TLS traffic into the tunnel. Packxy
   keeps this one grey rather than orange for that reason. Likewise
   `publish_entry SCDSet() failed: Success!` is harmless pppd noise.
+- **`WARN: Unknown authentication result: 2` on every connect** —
+  expected with an OTP gateway. The FortiGate answers the first
+  `/remote/logincheck` with `ret=2` and a `tokeninfo=` field to ask for
+  the second factor; openfortivpn only names `ret` 0, 1 and 6, warns on
+  anything else, then sends the OTP and authenticates. Packxy keeps it
+  grey; any other `ret` value stays orange.
 - **The log doesn't reflect a change you just built** — replacing
   `Packxy.app` does **not** restart a running instance. Quit Packxy
   from the menu bar and reopen it. Every connect logs a
